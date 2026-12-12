@@ -8,9 +8,47 @@
 #include <QMimeData>
 #include <QMessageBox>
 
+#include <PointData/storage/interface/PointDataAccess.h>
+#include <biovault_bfloat16/biovault_bfloat16.h>
+
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+
 Q_PLUGIN_METADATA(IID "studio.manivault.ATACViewPlugin")
 
 using namespace mv;
+
+namespace
+{
+    template<typename Value>
+    float readPointValue(const PointDataAccessView& view, const char* bytes)
+    {
+        if (view.elementSizeBytes != sizeof(Value))
+            throw std::runtime_error("Point-data access view has an inconsistent element size");
+
+        Value value;
+        std::memcpy(&value, bytes, sizeof(value));
+        return static_cast<float>(value);
+    }
+
+    float readPointValue(const PointDataAccessView& view, const std::uint64_t row)
+    {
+        const auto* bytes = view.rowData(row);
+        switch (view.elementTypeIndex)
+        {
+        case 0: return readPointValue<float>(view, bytes);
+        case 1: return readPointValue<biovault::bfloat16_t>(view, bytes);
+        case 2: return readPointValue<std::int32_t>(view, bytes);
+        case 3: return readPointValue<std::uint32_t>(view, bytes);
+        case 4: return readPointValue<std::int16_t>(view, bytes);
+        case 5: return readPointValue<std::uint16_t>(view, bytes);
+        case 6: return readPointValue<std::int8_t>(view, bytes);
+        case 7: return readPointValue<std::uint8_t>(view, bytes);
+        default: throw std::invalid_argument("Unsupported point-data element type");
+        }
+    }
+}
 
 ATACViewPlugin::ATACViewPlugin(const PluginFactory* factory) :
     ViewPlugin(factory),
@@ -133,8 +171,23 @@ void ATACViewPlugin::computePCA()
         if (enabledDimensions[i])
             dimensionIndices.push_back(i);
 
-    // populate data
-    featureDataset->populateDataForDimensions<std::vector<float>, std::vector<unsigned int>>(data, dimensionIndices);
+    // Populate point-major data from the selected dimensions using streamed columns.
+    const auto numRows = featureDataset->getNumPoints();
+    const auto numDimensions = dimensionIndices.size();
+    for (std::size_t column = 0; column < numDimensions; ++column)
+    {
+        std::uint64_t outputRow = 0;
+        featureDataset->visitColumns(dimensionIndices[column], 1, [&](const PointDataAccessView& view) {
+            if (view.columns != 1 || outputRow > numRows || view.rows > numRows - outputRow)
+                throw std::runtime_error("Point-data column visitor returned an invalid shape");
+
+            for (std::uint64_t row = 0; row < view.rows; ++row)
+                data[outputRow++ * numDimensions + column] = readPointValue(view, row);
+        });
+
+        if (outputRow != numRows)
+            throw std::runtime_error("Point-data column visitor returned an unexpected row count");
+    }
 
     if (!_pcaInputDataset.isValid()) {
         _pcaInputDataset = mv::data().createDataset("Points", "Dataset for PCA");
